@@ -1,6 +1,7 @@
-import fnmatch, hmac, json, os, shutil, threading, time
+import fnmatch, hmac, json, logging, os, re, shutil, threading, time
 from collections import deque
-from pathlib import Path
+from logging.handlers import RotatingFileHandler
+from pathlib import Path, PurePosixPath
 from flask import Flask, Response, jsonify, request
 
 import diac as dm
@@ -10,12 +11,15 @@ if not MEDIA.exists() and Path("/data").exists():
     MEDIA = Path("/data")
 CONFIG = Path(os.environ.get("CONFIG_DIR", "/config"))
 CONFIG.mkdir(parents=True, exist_ok=True)
+VERSION = "0.2.0"
 PORT = int(os.environ.get("PORT", "8766"))
 AUTH = (os.environ.get("AUTH_USER", ""), os.environ.get("AUTH_PASS", ""))
 SETTINGS_FILE, STATE_FILE = CONFIG / "settings.json", CONFIG / "state.json"
+LOG_FILE, LOG_BACKUPS = CONFIG / "srt-fixer.log", 3
 DEFAULTS = {"pattern": "*.ro.srt", "interval": 60, "watch": False, "backup": True,
             "work_folder": "", "watch_folder": "",
-            "exclude": [], "diac_none": 1.5, "diac_complete": 20.0}
+            "exclude": [], "diac_none": 1.5, "diac_complete": 20.0,
+            "hook": False, "hook_delay": 60, "hook_tries": 5, "hook_maps": []}
 
 SEDILA = str.maketrans("şţŞŢ", "șțȘȚ")
 MOJIBAKE = "ºþªÞãÃ"
@@ -51,10 +55,24 @@ def save_settings():
     SETTINGS_FILE.write_text(json.dumps(settings))
 
 
+file_log = logging.getLogger("srtfixer")
+file_log.setLevel(logging.INFO)
+file_log.propagate = False
+file_log.addHandler(RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=LOG_BACKUPS, encoding="utf-8"))
+
+
 def add_log(msg):
-    line = f"{time.strftime('%H:%M:%S')}  {msg}"
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}"
     log.appendleft(line)
     print(line, flush=True)
+    file_log.info(line)
+
+
+try:
+    for _l in LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-300:]:
+        log.appendleft(_l)
+except FileNotFoundError:
+    pass
 
 
 def resolve(rel):
@@ -381,6 +399,140 @@ def watcher():
             lock.release()
 
 
+# ---------- webhook Sonarr / Radarr / Bazarr ----------
+
+VIDEO_EXT = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts", ".srt"}
+SEASON = re.compile(r"^(season|sezon|series|specials?|temporada|staffel|s\d+)\b", re.I)
+pending = {}
+pend_lock = threading.Lock()
+
+
+def find_tail(tail, max_depth=4):
+    root = MEDIA.resolve()
+    k = len(tail)
+    for dirpath, dirs, _ in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        depth = len(Path(dirpath).relative_to(root).parts)
+        if depth >= max_depth:
+            dirs[:] = []
+        if depth >= k and [x.lower() for x in Path(dirpath).parts[-k:]] == tail:
+            return Path(dirpath)
+    return None
+
+
+def map_path(p):
+    """Cale primită de la Sonarr/Radarr/Bazarr -> folder din media (sau None)."""
+    p = (p or "").replace("\\", "/").strip().rstrip("/")
+    if not p:
+        return None
+    pp = PurePosixPath(p)
+    if pp.suffix.lower() in VIDEO_EXT:
+        pp = pp.parent
+    s = str(pp)
+    root = str(MEDIA.resolve())
+    if s == root or s.startswith(root + "/"):
+        try:
+            return resolve(s[len(root):])
+        except ValueError:
+            pass
+    for line in settings["hook_maps"]:
+        if "=" not in line:
+            continue
+        frm, to = (x.strip() for x in line.split("=", 1))
+        frm = frm.rstrip("/")
+        if frm and (s == frm or s.startswith(frm + "/")):
+            try:
+                return resolve(to.strip("/") + "/" + s[len(frm):].lstrip("/"))
+            except ValueError:
+                pass
+    parts = [x for x in pp.parts if x != "/"]
+    for k in range(min(3, len(parts)), 0, -1):
+        if k == 1 and len(parts) > 1 and SEASON.match(parts[-1]):
+            continue
+        hit = find_tail([x.lower() for x in parts[-k:]])
+        if hit:
+            return hit
+    return None
+
+
+def hook_paths(d):
+    out = []
+    s, m = d.get("series") or {}, d.get("movie") or {}
+    files = ([d["episodeFile"]] if d.get("episodeFile") else []) + list(d.get("episodeFiles") or [])
+    for f in files:
+        if f.get("path"):
+            out.append(f["path"])
+        elif s.get("path") and f.get("relativePath"):
+            out.append(s["path"].rstrip("/") + "/" + f["relativePath"])
+    mf = d.get("movieFile") or {}
+    if mf.get("path"):
+        out.append(mf["path"])
+    elif m.get("folderPath"):
+        out.append(m["folderPath"])
+    if not out and s.get("path"):
+        out.append(s["path"])
+    extra = d.get("path")
+    out += extra if isinstance(extra, list) else ([extra] if extra else [])
+    return out
+
+
+def process_pending():
+    now = time.time()
+    with pend_lock:
+        due = [k for k, v in pending.items() if v["due"] <= now]
+    for k in due:
+        if not lock.acquire(blocking=False):
+            with pend_lock:
+                if k in pending:
+                    pending[k]["due"] = now + 15
+            continue
+        fixed, retry = 0, True
+        try:
+            folder = Path(k)
+            files = find(folder) if folder.is_dir() else []
+            retry = not files
+            for p in files:
+                try:
+                    r = encode_file(p, True, True)
+                except Exception as e:
+                    add_log(f"HOOK eroare  {rel_of(p)}: {e}")
+                    continue
+                if r and r[0] == "reparat":
+                    fixed += 1
+                    add_log(f"HOOK reparat  {rel_of(p)}  |  {r[2]}")
+                elif r and r[0] == "stricat":
+                    add_log(f"HOOK sărit (NUL)  {rel_of(p)}")
+                elif r and r[0] == "în scriere":
+                    retry = True
+            if files:
+                STATE_FILE.write_text(json.dumps(state))
+        finally:
+            lock.release()
+        with pend_lock:
+            v = pending.get(k)
+            if not v:
+                continue
+            v["tries"] += 1
+            if retry and v["tries"] < int(settings["hook_tries"]):
+                v["due"] = time.time() + int(settings["hook_delay"])
+            else:
+                pending.pop(k)
+                rel = rel_of(Path(k))
+                if retry:
+                    add_log(f"HOOK: niciun subtitru {settings['pattern']} gata în /{rel} după {v['tries']} încercări")
+                else:
+                    add_log(f"HOOK gata: /{rel} ({fixed} reparate)")
+
+
+def hook_loop():
+    while True:
+        time.sleep(3)
+        try:
+            process_pending()
+        except Exception as e:
+            add_log(f"HOOK eroare internă: {e}")
+
+
 app = Flask(__name__)
 
 
@@ -425,7 +577,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 </style></head><body>
 
 <div class="card">
-<h1>SRT Fixer</h1>
+<h1>SRT Fixer <span class="muted" id="ver"></span></h1>
 <div id="st">...</div>
 <progress id="pg" style="display:none"></progress>
 <button id="stopbtn" class="danger" style="display:none" onclick="stop()">Oprește</button>
@@ -465,6 +617,18 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 <input type="text" id="fq" placeholder="Filtrează după nume sau stare..." size="34" oninput="lastKey='';poll(1)">
 <div id="rtable" style="max-height:420px;overflow:auto;margin-top:8px"></div></div>
 
+<div class="card"><details><summary>Integrare Sonarr / Radarr / Bazarr</summary><div style="margin-top:8px">
+<label><input type="checkbox" id="hook"> Activează webhook</label>
+<label>Așteaptă <input type="number" id="hdelay" min="5" style="width:70px"> s</label>
+<label>Încercări <input type="number" id="htries" min="1" style="width:60px"></label><br>
+<div class="muted">Adresa: <code id="hookurl"></code></div>
+<label style="vertical-align:top">Mapări căi (cale la Sonarr/Radarr=folder față de media, una pe linie, ex. <code>/tv=TV Shows</code>)</label><br>
+<textarea id="hmaps" rows="3" cols="40"></textarea><br>
+<input type="text" id="tpath" size="40" placeholder="Cale de testat, ex. /tv/Columbo (1971)/Season 01">
+<button class="sec" onclick="testPath()">Testează calea</button>
+<button onclick="save()">Salvează</button>
+<div class="muted" style="margin-top:6px"><b>Sonarr/Radarr:</b> Settings → Connect → + → Webhook; URL = adresa de mai sus, Method POST (dacă ai setat parolă, completează utilizatorul și parola); bifează On Import și On Upgrade. Subtitrarea poate apărea mai târziu (de exemplu de la Bazarr), de aceea aplicația reîncearcă de câteva ori. <b>Bazarr:</b> Settings → Subtitles → Custom Post-Processing, comanda <code>curl -s -G --data-urlencode "path={{subtitles}}" ADRESA</code> (verifică în Bazarr numele exact al variabilei). Webhook-ul face doar repararea encodingului.</div></div></details></div>
+
 <div class="card"><details><summary>Setări</summary><div style="margin-top:8px">
 <label>Pattern fișiere <input type="text" id="pattern" size="14"></label>
 <label>Interval monitorizare (s) <input type="number" id="interval" min="10" style="width:80px"></label>
@@ -476,7 +640,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 <button onclick="save()">Salvează setările</button>
 <div class="muted">Pentru o curățare unică a tuturor subtitrărilor, pune temporar pattern <code>*.srt</code>.</div></div></details></div>
 
-<div class="card"><b>Jurnal</b> <button class="sec" style="float:right" onclick="clearWhat('log')">Șterge jurnal</button><pre id="log"></pre></div>
+<div class="card"><b>Jurnal</b> <a href="api/log" download="srt-fixer.log" class="muted">Descarcă</a> <button class="sec" style="float:right" onclick="clearWhat('log')">Șterge jurnal</button><pre id="log"></pre></div>
 
 <dialog id="dlg"><b>Alege folder</b>
 <div class="muted" id="crumb" style="margin-top:6px"></div><div id="dirs"></div><div class="muted" id="cnt"></div>
@@ -504,6 +668,8 @@ async function clearWhat(w){await api('api/clear',{what:w});lastKey='';poll()}
 async function save(){
  const ok=await api('api/settings',{pattern:$('pattern').value,interval:+$('interval').value||60,watch:$('watch').checked,
  backup:$('backup').checked,watch_folder:$('wtf').value,diac_none:+$('dn').value||1.5,diac_complete:+$('dc').value||20,
+ hook:$('hook').checked,hook_delay:+$('hdelay').value||60,hook_tries:+$('htries').value||5,
+ hook_maps:$('hmaps').value.split('\\n').map(s=>s.trim()).filter(Boolean),
  exclude:$('exc').value.split('\\n').map(s=>s.trim()).filter(Boolean)});
  if(ok)toast('Setări salvate ✓');poll()}
 
@@ -520,6 +686,9 @@ async function browse(path){
 function pick(id){target=id;browse($(id).value||'');$('dlg').showModal()}
 function choose(){$(target).value=cur;$('dlg').close()}
 
+async function testPath(){
+ const r=await fetch('api/mappath',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:$('tpath').value})});
+ const d=await r.json();toast(d.folder===null?'Negăsit: adaugă o mapare de căi':'Găsit: /'+d.folder)}
 function cls(s){
  if(/^(eroare|stricat|lipsește)/.test(s))return'bad';
  if(/^(de reparat|mai are|păstrat|în scriere|sărit|fără diacritice|parțial)/.test(s))return'warn';
@@ -531,13 +700,16 @@ async function poll(fast){
  const j=d.job,S=d.settings;lastJob=j;
  if(!loaded){$('pattern').value=S.pattern;$('interval').value=S.interval;$('watch').checked=S.watch;$('backup').checked=S.backup;
   $('wf').value=S.work_folder;$('wtf').value=S.watch_folder;$('dn').value=S.diac_none;$('dc').value=S.diac_complete;
-  $('exc').value=(S.exclude||[]).join('\\n');loaded=true}
+  $('exc').value=(S.exclude||[]).join('\\n');$('hook').checked=S.hook;$('hdelay').value=S.hook_delay;$('htries').value=S.hook_tries;
+  $('hmaps').value=(S.hook_maps||[]).join('\\n');
+  $('hookurl').textContent=location.origin+location.pathname.replace(/[^/]*$/,'')+'api/hook';loaded=true}
  let t;
  if(j.running)t=j.stop?'⏳ Se oprește după fișierul curent... ('+j.done+'/'+j.total+')':'▶ Rulează: '+j.name+' — '+j.done+'/'+j.total;
  else if(j.stopped)t='⏹ Oprit: '+j.name+' la '+j.done+'/'+j.total;
  else if(j.name)t='✔ Gata: '+j.name;
  else t=S.watch?'Monitorizare activă ('+S.pattern+' în /'+S.watch_folder+')':'Inactiv';
- $('st').textContent=t;
+ if(d.pending.length&&!j.running)t+=' · Hook: '+d.pending.length+' folder(e) programat(e)';
+ $('st').textContent=t;$('ver').textContent='v'+d.version;
  const pg=$('pg');pg.style.display=j.running?'':'none';pg.max=j.total||1;pg.value=j.done;
  const sb=$('stopbtn');sb.style.display=j.running?'':'none';sb.disabled=j.stop;sb.textContent=j.stop?'Se oprește...':'Oprește';
  document.querySelectorAll('button[data-act]').forEach(b=>b.disabled=j.running);
@@ -564,7 +736,52 @@ def index():
 
 @app.get("/api/state")
 def api_state():
-    return jsonify(settings=settings, status=status, job=job, log=list(log))
+    with pend_lock:
+        queue = [{"folder": rel_of(Path(k)), "in": max(0, int(v["due"] - time.time()))} for k, v in pending.items()]
+    return jsonify(settings=settings, status=status, job=job, log=list(log), version=VERSION, pending=queue)
+
+
+@app.route("/api/hook", methods=["GET", "POST"])
+def api_hook():
+    if not settings["hook"]:
+        return jsonify(error="Integrarea webhook este dezactivată (activeaz-o în Setări)"), 403
+    d = request.get_json(silent=True) or {}
+    ev = d.get("eventType") or request.args.get("event", "")
+    if ev == "Test":
+        add_log("HOOK test primit")
+        return jsonify(ok=True, test=True)
+    if ev and ev not in ("Download", "Upgrade", "Rename"):
+        return jsonify(ok=True, ignored=ev)
+    paths = hook_paths(d) + request.args.getlist("path")
+    queued, missing = [], []
+    for p in paths:
+        folder = map_path(p)
+        if folder is None:
+            missing.append(p)
+            add_log(f"HOOK: nu găsesc în media folderul pentru {p}; adaugă o mapare de căi")
+        elif str(folder) not in queued:
+            queued.append(str(folder))
+    with pend_lock:
+        for k in queued:
+            pending.setdefault(k, {"due": time.time() + int(settings["hook_delay"]), "tries": 0})
+    for k in queued:
+        add_log(f"HOOK {ev or 'cale'}: /{rel_of(Path(k))} programat peste {settings['hook_delay']}s")
+    return jsonify(ok=True, queued=[rel_of(Path(k)) for k in queued], unresolved=missing), 202
+
+
+@app.post("/api/mappath")
+def api_mappath():
+    f = map_path((request.get_json(silent=True) or {}).get("path"))
+    return jsonify(folder=None if f is None else rel_of(f))
+
+
+@app.get("/api/log")
+def api_log():
+    parts = []
+    for f in [Path(f"{LOG_FILE}.{i}") for i in range(LOG_BACKUPS, 0, -1)] + [LOG_FILE]:
+        if f.exists():
+            parts.append(f.read_text(encoding="utf-8", errors="replace"))
+    return Response("".join(parts), mimetype="text/plain; charset=utf-8")
 
 
 @app.get("/api/browse")
@@ -614,6 +831,11 @@ def api_clear():
     what = (request.get_json(silent=True) or {}).get("what")
     if what == "log":
         log.clear()
+        for f in [LOG_FILE] + [Path(f"{LOG_FILE}.{i}") for i in range(1, LOG_BACKUPS + 1)]:
+            try:
+                f.write_text("") if f == LOG_FILE else f.unlink()
+            except FileNotFoundError:
+                pass
     elif what == "results" and not job["running"]:
         job.update(name="", stopped=False, done=0, total=0, rows=[], summary="")
     return jsonify(ok=True)
@@ -637,7 +859,8 @@ def api_settings():
 
 
 if __name__ == "__main__":
-    add_log(f"Pornit. Folder media: {MEDIA}")
+    add_log(f"Pornit v{VERSION}. Folder media: {MEDIA}")
     threading.Thread(target=watcher, daemon=True).start()
+    threading.Thread(target=hook_loop, daemon=True).start()
     wake.set()
     app.run(host="0.0.0.0", port=PORT)

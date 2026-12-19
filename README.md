@@ -15,6 +15,8 @@ Aplicație web (Docker, gândită pentru Unraid) care repară în bulk subtitră
 - Tabel de rezultate cu filtru și buton de ștergere a rezultatelor.
 - **Dry run** înainte de orice modificare; lângă fiecare fișier modificat se păstrează un `.bak` cu originalul.
 - Monitorizare automată opțională: repară subtitrările noi `*.ro.srt` (doar encodingul).
+- Webhook pentru Sonarr, Radarr și Bazarr: la fiecare import procesează doar folderul respectiv, fără scanarea întregii biblioteci.
+- Jurnal persistent în `/config/srt-fixer.log` (rotit automat, descărcabil din interfață).
 - Adăugare de diacritice, doar manual: analiză rapidă (fără / parțial / complet), previzualizare, aplicare.
 - Fișierele parțiale: se modifică doar cuvintele care nu au deja diacritice. MAJUSCULELE și numele proprii (majusculă în mijlocul propoziției, plus o listă de excluderi) sunt tratate separat.
 - Fișierele care conțin caractere NUL (corupte) nu sunt niciodată scrise, ci sărite și raportate.
@@ -44,6 +46,20 @@ Pentru un disc din Unassigned Devices, montează `/mnt/disks/NUME` la `/media`.
 - **Monitorizare automată** (în *Setări*): repară subtitrările noi din folderul ales, la interval. Nu adaugă diacritice.
 - Modelul (~11 MB) se descarcă din Hugging Face la prima folosire în `/config/model` și se încarcă în memorie doar cât durează jobul.
 - Un singur job rulează la un moment dat.
+
+## Integrare Sonarr / Radarr / Bazarr
+
+Activeaz-o în interfață, la **Integrare Sonarr / Radarr / Bazarr**. Adresa webhook-ului este `http://IP-NAS:8766/api/hook`.
+
+- **Sonarr / Radarr:** *Settings → Connect → + → Webhook*, Method `POST`, URL-ul de mai sus, evenimentele *On Import* și *On Upgrade*. Butonul *Test* din Sonarr/Radarr primește răspuns corect. Dacă ai setat `AUTH_USER` și `AUTH_PASS`, completează același utilizator și parolă în webhook.
+- **Bazarr:** *Settings → Subtitles → Custom Post-Processing*, cu o comandă de forma `curl -s -G --data-urlencode "path={{subtitles}}" http://IP-NAS:8766/api/hook` (verifică în Bazarr numele exact al variabilei).
+- **Căi:** Sonarr/Radarr trimit calea văzută în containerul lor (de exemplu `/tv/Columbo (1971)/Season 01`). Aplicația o caută automat în folderul media după numele folderelor. Dacă aceeași denumire apare în mai multe locuri, adaugă o mapare de forma `/tv=TV Shows` (cale la Sonarr/Radarr = folder față de media). Câmpul *Testează calea* arată ce folder a găsit.
+- **Subtitrarea poate apărea mai târziu** decât importul (de exemplu de la Bazarr). După import, aplicația așteaptă (implicit 60 s), caută subtitrările care se potrivesc cu pattern-ul din folder și reîncearcă de câteva ori (implicit 5) dacă nu există încă sau sunt în curs de scriere.
+- Webhook-ul face doar repararea encodingului; diacriticele se adaugă manual.
+
+## Jurnal
+
+Jurnalul se salvează în `/config/srt-fixer.log` (rotație la 1 MB, 3 fișiere vechi), deci rămâne după repornirea containerului. Se poate descărca din interfață (*Descarcă*) sau șterge cu *Șterge jurnal*.
 
 ## Acuratețe
 
