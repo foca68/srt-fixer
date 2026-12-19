@@ -2,14 +2,14 @@
 <Container version="2">
   <Name>srt-fixer</Name>
   <Repository>ghcr.io/foca68/srt-fixer:latest</Repository>
-  <Registry/>
+  <Registry>https://github.com/foca68/srt-fixer/pkgs/container/srt-fixer</Registry>
   <Network>bridge</Network>
   <MyIP/>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
   <Support>https://github.com/foca68/srt-fixer/issues</Support>
   <Project>https://github.com/foca68/srt-fixer</Project>
-  <Overview>Repara automat diacriticele din subtitrarile .srt (Windows-1250 citit gresit, ş/ţ cu sedila) si le salveaza in UTF-8. Interfata web cu dry run si monitorizare automata pentru fisiere noi *.ro.srt.</Overview>
+  <Overview>Repara subtitrarile .srt romanesti: encoding (Windows-1250, UTF-16) in UTF-8 cu diacritice corecte, sedila in virgula, adaugare de diacritice lipsa, recuperare si curatare .bak. Interfata web cu selector de foldere.</Overview>
   <Category>MediaApp:Other Tools:</Category>
   <WebUI>http://[IP]:[PORT:8766]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/foca68/srt-fixer/main/my-srt-fixer.xml</TemplateURL>
@@ -22,6 +22,8 @@
   <DonateLink/>
   <Requires/>
   <Config Name="Web UI" Target="8766" Default="8766" Mode="tcp" Description="Portul interfetei web" Type="Port" Display="always" Required="true" Mask="false">8766</Config>
-  <Config Name="Folder filme" Target="/media" Default="/mnt/user/media" Mode="rw" Description="Folderul radacina cu filmele si subtitrarile. Subfolderele se aleg din interfata aplicatiei" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media</Config>
-  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/srt-fixer" Mode="rw" Description="Setari si istoric" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/srt-fixer</Config>
+  <Config Name="Folder media" Target="/media" Default="/mnt/medialib" Mode="rw" Description="Folderul radacina cu filmele si subtitrarile. Subfolderele se aleg din interfata aplicatiei" Type="Path" Display="always" Required="true" Mask="false">/mnt/medialib</Config>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/srt-fixer" Mode="rw" Description="Setari, istoric si modelul de diacritice" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/srt-fixer</Config>
+  <Config Name="Utilizator interfata" Target="AUTH_USER" Default="" Mode="" Description="Optional: utilizator pentru protejarea interfetei web (lasa gol pentru fara autentificare)" Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Parola interfata" Target="AUTH_PASS" Default="" Mode="" Description="Optional: parola (se aplica doar daca si utilizatorul este completat)" Type="Variable" Display="advanced" Required="false" Mask="true"/>
 </Container>

@@ -1,15 +1,17 @@
-import json, os, threading, time, fnmatch
+import fnmatch, hmac, json, os, shutil, threading, time
 from collections import deque
 from pathlib import Path
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request
 
 import diac as dm
 
 MEDIA = Path(os.environ.get("MEDIA_DIR", "/media"))
-if not MEDIA.exists() and Path("/data").exists():  # compatibilitate cu vechiul mount /data
+if not MEDIA.exists() and Path("/data").exists():
     MEDIA = Path("/data")
 CONFIG = Path(os.environ.get("CONFIG_DIR", "/config"))
 CONFIG.mkdir(parents=True, exist_ok=True)
+PORT = int(os.environ.get("PORT", "8766"))
+AUTH = (os.environ.get("AUTH_USER", ""), os.environ.get("AUTH_PASS", ""))
 SETTINGS_FILE, STATE_FILE = CONFIG / "settings.json", CONFIG / "state.json"
 DEFAULTS = {"pattern": "*.ro.srt", "interval": 60, "watch": False, "backup": True,
             "work_folder": "", "watch_folder": "",
@@ -18,14 +20,20 @@ DEFAULTS = {"pattern": "*.ro.srt", "interval": 60, "watch": False, "backup": Tru
 SEDILA = str.maketrans("şţŞŢ", "șțȘȚ")
 MOJIBAKE = "ºþªÞãÃ"
 RO = "ăâîșțĂÂÎȘȚ"
-# Caractere care nu pot apărea într-un fișier cu mojibake cp1250->cp1252,
-# deci dacă există, fișierul UTF-8 e deja corect (inclusiv varianta cu sedilă)
 CORRECT = "ăĂșțȘȚşţŞŢ"
+CLASS_LABEL = {"none": "fără diacritice", "partial": "parțial", "complete": "complet", "empty": "prea puține cuvinte"}
 
 lock = threading.Lock()
 wake = threading.Event()
 log = deque(maxlen=300)
-status = {"running": False, "last_scan": None, "last_summary": ""}
+status = {"last_scan": None}
+job = {"name": "", "running": False, "stop": False, "stopped": False,
+       "done": 0, "total": 0, "rows": [], "summary": ""}
+watch_err = ""
+
+
+class Fatal(Exception):
+    pass
 
 
 def load(path, default):
@@ -39,6 +47,10 @@ settings = {**DEFAULTS, **load(SETTINGS_FILE, {})}
 state = load(STATE_FILE, {})
 
 
+def save_settings():
+    SETTINGS_FILE.write_text(json.dumps(settings))
+
+
 def add_log(msg):
     line = f"{time.strftime('%H:%M:%S')}  {msg}"
     log.appendleft(line)
@@ -46,7 +58,7 @@ def add_log(msg):
 
 
 def resolve(rel):
-    """Transformă un folder relativ la MEDIA într-o cale sigură (fără ieșire din MEDIA)."""
+    """Cale sigură în interiorul MEDIA."""
     root = MEDIA.resolve()
     p = (root / (rel or "").strip("/\\")).resolve()
     if p != root and root not in p.parents:
@@ -61,11 +73,28 @@ def rel_of(p):
     return "" if p == root else str(p.relative_to(root)).replace(os.sep, "/")
 
 
+def decode_utf16(raw: bytes):
+    """UTF-16 cu BOM, sau fără BOM dar cu structură clară."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    if len(raw) > 8 and raw.count(b"\x00") > len(raw) // 4:
+        for enc in ("utf-16-le", "utf-16-be"):
+            try:
+                t = raw.decode(enc)
+            except UnicodeDecodeError:
+                continue
+            if "-->" in t and all(ord(c) < 0x2800 for c in t):
+                return t
+    return None
+
+
 def fix(raw: bytes) -> str:
+    t16 = decode_utf16(raw)
+    if t16 is not None:
+        return t16.translate(SEDILA)
     try:
         text = raw.decode("utf-8-sig")
-        already_ok = any(c in text for c in CORRECT)  # diacritice românești deja corecte
-        if not already_ok and any(c in text for c in MOJIBAKE):  # UTF-8 valid, dar stricat
+        if not any(c in text for c in CORRECT) and any(c in text for c in MOJIBAKE):
             try:
                 text = text.encode("cp1252").decode("cp1250")
             except (UnicodeEncodeError, UnicodeDecodeError):
@@ -82,285 +111,449 @@ def sample(text):
     return ""
 
 
-def scan(apply, use_state, folder):
-    if not lock.acquire(blocking=False):
-        return
-    status["running"] = True
-    changed = checked = 0
+def row(p, state_label, info="", ex=""):
+    path = rel_of(p) if isinstance(p, Path) else p
+    job["rows"].append({"path": path, "state": state_label, "info": info, "ex": ex})
+
+
+def find(base, bak=False):
+    pat = settings["pattern"].lower()
+    out = []
+    for p in base.rglob("*"):
+        n = p.name.lower()
+        if bak:
+            if not n.endswith(".srt.bak"):
+                continue
+            n = n[:-4]
+        elif not n.endswith(".srt"):
+            continue
+        if p.is_file() and fnmatch.fnmatch(n, pat):
+            out.append(p)
+    return sorted(out)
+
+
+def run_files(files, handle):
+    job["total"] = len(files)
+    for p in files:
+        if job["stop"]:
+            job["stopped"] = True
+            add_log(f"Oprit de utilizator la {job['done']}/{job['total']}")
+            return
+        try:
+            handle(p)
+        except Fatal:
+            raise
+        except Exception as e:
+            row(p, "eroare", str(e))
+            add_log(f"EROARE  {rel_of(p)}: {e}")
+        job["done"] += 1
+
+
+def summarize(counts):
+    return ", ".join(f"{v} {k}" for k, v in counts.items())
+
+
+# ---------- encoding ----------
+
+def encode_file(p, apply, use_state):
+    st = p.stat()
+    if time.time() - st.st_mtime < 10:
+        return ("în scriere", "modificat acum câteva secunde; reîncearcă", "")
+    key = str(p)
+    if use_state and state.get(key) == st.st_mtime_ns:
+        return None
+    raw = p.read_bytes()
+    text = fix(raw)
+    if "\x00" in text:
+        return ("stricat", "conține caractere NUL; folosește Recuperare din .bak", "")
+    new = text.encode("utf-8")
+    result = ("ok", "", "")
+    if new != raw:
+        if apply:
+            bak = p.with_name(p.name + ".bak")
+            if settings["backup"] and not bak.exists():
+                bak.write_bytes(raw)
+            p.write_bytes(new)
+            result = ("reparat", "", sample(text))
+        else:
+            result = ("de reparat", "", sample(text))
+    if apply or use_state:
+        state[key] = p.stat().st_mtime_ns
+    return result
+
+
+def w_encoding(apply):
+    def worker(base):
+        files = find(base)
+        counts = {}
+
+        def handle(p):
+            r = encode_file(p, apply, False)
+            if r is None:
+                return
+            counts[r[0]] = counts.get(r[0], 0) + 1
+            if r[0] != "ok":
+                row(p, r[0], r[1], r[2])
+                if r[0] == "reparat":
+                    add_log(f"REPARAT  {rel_of(p)}  |  {r[2]}")
+
+        run_files(files, handle)
+        if apply:
+            STATE_FILE.write_text(json.dumps(state))
+        job["summary"] = f"{len(files)} fișiere verificate: " + (summarize(counts) or "nimic de raportat")
+    return worker
+
+
+# ---------- diacritice ----------
+
+def w_diac(mode):
+    def worker(base):
+        files = find(base)
+        counts, words, rs = {}, 0, None
+
+        def handle(p):
+            nonlocal rs, words
+            if time.time() - p.stat().st_mtime < 10:
+                row(p, "în scriere", "modificat acum câteva secunde; reîncearcă")
+                return
+            raw = p.read_bytes()
+            text = fix(raw)
+            if "\x00" in text:
+                row(p, "stricat", "conține caractere NUL; folosește Recuperare din .bak")
+                return
+            lines = text.replace("\r\n", "\n").split("\n")
+            idx = dm.text_line_indexes(lines)
+            cls, r, m, _ = dm.classify(lines, idx, float(settings["diac_none"] or 1.5),
+                                       float(settings["diac_complete"] or 20))
+            label = CLASS_LABEL[cls]
+            counts[label] = counts.get(label, 0) + 1
+            info = f"{r:.1f}% cuvinte cu diacritice, {m:.2f}% si/in fără diacritice"
+            samples = []
+            if mode != "analyze" and cls in ("none", "partial"):
+                if rs is None:
+                    add_log("Încarc modelul de diacritice (la prima folosire se descarcă din Hugging Face)...")
+                    try:
+                        rs = dm.get_restorer()
+                    except Exception as e:
+                        raise Fatal(f"nu pot încărca modelul ({e})")
+                new_text, ch, sk, samples = dm.process_text(text, rs, settings["exclude"])
+                newb = new_text.translate(SEDILA).encode("utf-8")
+                words += ch
+                info += f" · {ch} cuvinte {'modificate' if mode == 'apply' else 'de modificat'}"
+                if sk:
+                    info += f", {sk} linii sărite"
+                if mode == "apply" and newb != raw:
+                    bak = p.with_name(p.name + ".bak")
+                    if settings["backup"] and not bak.exists():
+                        bak.write_bytes(raw)
+                    p.write_bytes(newb)
+                    label = f"scris (era: {label})"
+                    add_log(f"DIACRITICE  {rel_of(p)}  |  {ch} cuvinte  {', '.join(samples)}")
+            row(p, label, info, ", ".join(samples))
+
+        run_files(files, handle)
+        job["summary"] = (f"{len(files)} fișiere: " + summarize(counts)
+                          + ("" if mode == "analyze" else f". Cuvinte {'modificate' if mode == 'apply' else 'de modificat'}: {words}"))
+    return worker
+
+
+# ---------- .bak ----------
+
+def health(cur):
+    if not cur.exists():
+        return "lipsește"
+    raw = cur.read_bytes()
+    if b"\x00" in raw:
+        return "stricat"
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "stricat"
+    return "ok" if fix(raw).encode("utf-8") == raw else "de reparat"
+
+
+def w_bak(mode, only_broken):
+    def worker(base):
+        files = find(base, bak=True)
+        counts = {}
+
+        def bump(k):
+            counts[k] = counts.get(k, 0) + 1
+
+        def handle(b):
+            cur = b.with_name(b.name[:-4])
+            h = health(cur)
+            if mode == "list":
+                note = {"ok": ".bak poate fi șters", "de reparat": "mai are encoding/sedilă de reparat",
+                        "stricat": "fișierul curent e stricat; recomand recuperarea",
+                        "lipsește": "subtitrarea nu mai există"}[h]
+                row(cur, "ok" if h == "ok" else h if h in ("stricat", "lipsește") else "de reparat", note)
+                bump(h)
+            elif mode == "restore":
+                if only_broken and h not in ("stricat", "lipsește"):
+                    row(cur, "sărit (fișier ok)")
+                    bump("sărite")
+                    return
+                shutil.copyfile(b, cur)
+                state.pop(str(cur), None)
+                row(cur, "restaurat", f"era: {h}")
+                add_log(f"RESTAURAT  {rel_of(cur)}  (era: {h})")
+                bump("restaurate")
+            else:
+                if h == "ok":
+                    b.unlink()
+                    row(cur, "șters", ".bak șters")
+                    bump("șterse")
+                else:
+                    row(cur, "păstrat", f"fișierul curent: {h}; .bak păstrat")
+                    bump("păstrate")
+
+        run_files(files, handle)
+        if mode == "restore":
+            STATE_FILE.write_text(json.dumps(state))
+        job["summary"] = f"{len(files)} fișiere .bak: " + (summarize(counts) or "niciun fișier .bak găsit")
+    return worker
+
+
+# ---------- joburi ----------
+
+def action_worker(action, d):
+    only = bool(d.get("only_broken"))
+    table = {
+        "encoding_dry": ("Encoding · dry run", lambda: w_encoding(False)),
+        "encoding": ("Encoding · reparare", lambda: w_encoding(True)),
+        "diac_analyze": ("Diacritice · analiză", lambda: w_diac("analyze")),
+        "diac_preview": ("Diacritice · previzualizare", lambda: w_diac("preview")),
+        "diac_apply": ("Diacritice · aplicare", lambda: w_diac("apply")),
+        "bak_list": ("Verificare .bak", lambda: w_bak("list", False)),
+        "bak_restore": ("Recuperare din .bak", lambda: w_bak("restore", only)),
+        "bak_delete": ("Ștergere .bak", lambda: w_bak("delete", False)),
+    }
+    if action not in table:
+        return None
+    return table[action][0], table[action][1]()
+
+
+def run_worker(worker, folder):
     try:
         base = resolve(folder)
-        add_log(f"Scanare {'reală' if apply else 'dry run'} în /{rel_of(base)}  (pattern {settings['pattern']})")
-        pat = settings["pattern"].lower()
-        for p in base.rglob("*"):
-            if not p.is_file() or not p.name.lower().endswith(".srt"):
-                continue
-            if not fnmatch.fnmatch(p.name.lower(), pat):
-                continue
-            try:
-                st = p.stat()
-                key = str(p)
-                if time.time() - st.st_mtime < 10:
-                    continue  # fișier încă în scriere
-                if use_state and state.get(key) == st.st_mtime_ns:
-                    continue
-                checked += 1
-                raw = p.read_bytes()
-                text = fix(raw)
-                new = text.encode("utf-8")
-                if new != raw:
-                    changed += 1
-                    rel = rel_of(p)
-                    if apply:
-                        bak = p.with_name(p.name + ".bak")
-                        if settings["backup"] and not bak.exists():
-                            bak.write_bytes(raw)
-                        p.write_bytes(new)
-                        add_log(f"REPARAT  {rel}  |  {sample(text)}")
-                    else:
-                        add_log(f"DE REPARAT (dry run)  {rel}  |  {sample(text)}")
-                if apply or use_state:
-                    state[key] = p.stat().st_mtime_ns
-            except Exception as e:
-                add_log(f"EROARE  {p}: {e}")
-        if apply or use_state:
-            STATE_FILE.write_text(json.dumps(state))
-        status["last_summary"] = (f"/{rel_of(base)}: {'reparate' if apply else 'de reparat'} "
-                                  f"{changed} din {checked} verificate")
-        if changed or not use_state:
-            add_log(status["last_summary"])
+        add_log(f"{job['name']} în /{rel_of(base)}  (pattern {settings['pattern']})")
+        worker(base)
+        if job["stopped"]:
+            job["summary"] += f" — oprit la {job['done']}/{job['total']}"
+        add_log(f"{job['name']}: {job['summary']}")
     except Exception as e:
-        add_log(f"EROARE  {e}")
+        job["summary"] = f"Eroare: {e}"
+        add_log(f"EROARE  {job['name']}: {e}")
     finally:
+        dm.release()
         status["last_scan"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        status["running"] = False
+        job["running"] = False
         lock.release()
 
 
 def watcher():
+    global watch_err
     while True:
         wake.wait(timeout=max(10, int(settings["interval"])))
         wake.clear()
-        if settings["watch"] and not status["running"]:
-            scan(apply=True, use_state=True, folder=settings["watch_folder"])
-
-
-diac = {"running": False, "stop": False, "mode": "", "done": 0, "total": 0, "rows": [], "summary": ""}
-
-
-def diac_job(mode, folder):
-    """mode: analyze (fără model) | preview (cu model, fără scriere) | apply (scrie fișierele)."""
-    if not lock.acquire(blocking=False):
-        return
-    status["running"] = True
-    diac.update(running=True, stop=False, mode=mode, done=0, total=0, rows=[], summary="")
-    rs = None
-    counts = {}
-    words = 0
-    model_failed = ""
-    try:
-        base = resolve(folder)
-        pat = settings["pattern"].lower()
-        files = sorted(p for p in base.rglob("*") if p.is_file() and p.name.lower().endswith(".srt")
-                       and fnmatch.fnmatch(p.name.lower(), pat))
-        diac["total"] = len(files)
-        add_log(f"Diacritice ({mode}) în /{rel_of(base)}: {len(files)} fișiere (pattern {settings['pattern']})")
-        for p in files:
-            if diac["stop"]:
-                add_log("Diacritice: oprit de utilizator")
-                break
-            row = {"path": rel_of(p)}
-            try:
-                if time.time() - p.stat().st_mtime < 10:
-                    row["cls"] = "busy"
-                else:
-                    raw = p.read_bytes()
-                    text = fix(raw)
-                    lines = text.replace("\r\n", "\n").split("\n")
-                    idx = dm.text_line_indexes(lines)
-                    cls, r, m, _ = dm.classify(lines, idx, float(settings["diac_none"] or 1.5),
-                                               float(settings["diac_complete"] or 20))
-                    row.update(cls=cls, r=round(r, 1), m=round(m, 2))
-                    if mode != "analyze" and cls in ("none", "partial"):
-                        if rs is None:
-                            add_log("Încarc modelul de diacritice (la prima folosire se descarcă din Hugging Face)...")
-                            try:
-                                rs = dm.get_restorer()
-                            except Exception as e:
-                                raise RuntimeError(f"Model: nu pot încărca modelul ({e})")
-                        new_text, ch, sk, samples = dm.process_text(text, rs, settings["exclude"])
-                        new_text = new_text.translate(SEDILA)
-                        row.update(changed=ch, skipped=sk, samples=samples)
-                        words += ch
-                        newb = new_text.encode("utf-8")
-                        if mode == "apply" and newb != raw:
-                            bak = p.with_name(p.name + ".bak")
-                            if settings["backup"] and not bak.exists():
-                                bak.write_bytes(raw)
-                            p.write_bytes(newb)
-                            row["written"] = True
-                            add_log(f"DIACRITICE  {row['path']}  |  {ch} cuvinte  {', '.join(samples)}")
-                    counts[cls] = counts.get(cls, 0) + 1
-            except Exception as e:
-                row.update(cls="error", err=str(e))
-                add_log(f"EROARE diacritice  {p}: {e}")
-                counts["error"] = counts.get("error", 0) + 1
-                if str(e).startswith("Model:"):
-                    model_failed = str(e)
-            diac["rows"].append(row)
-            diac["done"] += 1
-            if model_failed:
-                break
-        names = {"none": "fără", "partial": "parțiale", "complete": "complete", "empty": "goale", "error": "erori"}
-        diac["summary"] = (", ".join(f"{v} {names.get(k, k)}" for k, v in counts.items())
-                           + (f". Cuvinte {'modificate' if mode == 'apply' else 'de modificat'}: {words}" if mode != "analyze" else ""))
-        if model_failed:
-            diac["summary"] = "Oprit: " + model_failed
-        add_log(f"Diacritice ({mode}) gata: {diac['summary']}")
-    except Exception as e:
-        diac["summary"] = f"Eroare: {e}"
-        add_log(f"EROARE diacritice  {e}")
-    finally:
-        dm.release()
-        status["last_scan"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        diac["running"] = False
-        status["running"] = False
-        lock.release()
+        if not settings["watch"] or not lock.acquire(blocking=False):
+            continue
+        try:
+            base = resolve(settings["watch_folder"])
+            watch_err = ""
+            for p in find(base):
+                try:
+                    r = encode_file(p, True, True)
+                except Exception as e:
+                    add_log(f"MONITORIZARE eroare  {rel_of(p)}: {e}")
+                    continue
+                if r and r[0] == "reparat":
+                    add_log(f"MONITORIZARE reparat  {rel_of(p)}  |  {r[2]}")
+                elif r and r[0] == "stricat":
+                    add_log(f"MONITORIZARE sărit (NUL)  {rel_of(p)}")
+            STATE_FILE.write_text(json.dumps(state))
+        except ValueError as e:
+            if str(e) != watch_err:
+                watch_err = str(e)
+                add_log(f"MONITORIZARE: {e}")
+        finally:
+            lock.release()
 
 
 app = Flask(__name__)
 
+
+@app.before_request
+def check_auth():
+    if AUTH[0] and AUTH[1]:
+        a = request.authorization
+        if not a or not hmac.compare_digest(a.username or "", AUTH[0]) \
+                or not hmac.compare_digest(a.password or "", AUTH[1]):
+            return Response("Autentificare necesară", 401, {"WWW-Authenticate": 'Basic realm="SRT Fixer"'})
+
+
 PAGE = """<!doctype html><html lang="ro"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>SRT Fixer</title>
 <style>
-:root{--bg:#fff;--fg:#1c1c1e;--card:#f3f4f6;--bd:#d1d5db;--ac:#2563eb}
-@media(prefers-color-scheme:dark){:root{--bg:#16181d;--fg:#e5e7eb;--card:#20242b;--bd:#374151;--ac:#3b82f6}}
-body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--fg);max-width:900px;margin:0 auto;padding:20px}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:16px;margin-bottom:16px}
-button{background:var(--ac);color:#fff;border:0;border-radius:6px;padding:9px 14px;cursor:pointer;margin-right:6px}
+:root{--bg:#fff;--fg:#1c1c1e;--card:#f3f4f6;--bd:#d1d5db;--ac:#2563eb;--bad:#b91c1c;--warn:#b45309;--good:#15803d}
+@media(prefers-color-scheme:dark){:root{--bg:#16181d;--fg:#e5e7eb;--card:#20242b;--bd:#374151;--ac:#3b82f6;--bad:#f87171;--warn:#fbbf24;--good:#4ade80}}
+*{box-sizing:border-box}
+body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--fg);max-width:980px;margin:0 auto;padding:16px}
+h1{margin:0 0 6px;font-size:22px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:14px;margin-bottom:14px}
+button{background:var(--ac);color:#fff;border:0;border-radius:6px;padding:8px 13px;cursor:pointer;margin:3px 6px 3px 0;font-size:14px}
 button.sec{background:transparent;color:var(--fg);border:1px solid var(--bd)}
-input[type=text],input[type=number]{background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:7px}
+button.danger{background:var(--bad)}
+button:disabled{opacity:.45;cursor:not-allowed}
+input[type=text],input[type=number],textarea{background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:7px;max-width:100%}
 label{display:inline-block;margin:4px 14px 4px 0}
-pre{white-space:pre-wrap;font-size:13px;max-height:420px;overflow:auto;margin:0}
-.muted{opacity:.7;font-size:14px}
+pre{white-space:pre-wrap;font-size:13px;max-height:360px;overflow:auto;margin:8px 0 0}
+.muted{opacity:.7;font-size:13px}
+.step{border-top:1px solid var(--bd);padding-top:10px;margin-top:10px}
+.step:first-of-type{border-top:0;margin-top:0;padding-top:0}
+progress{width:100%;height:12px;margin:8px 0}
+table{border-collapse:collapse;font-size:13px;width:100%}
+th,td{border-bottom:1px solid var(--bd);padding:4px 6px;text-align:left;vertical-align:top;word-break:break-word}
+.bad{color:var(--bad);font-weight:600}.warn{color:var(--warn);font-weight:600}.good{color:var(--good);font-weight:600}
+details>summary{cursor:pointer;font-weight:600}
 dialog{background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:10px;width:min(520px,92vw);padding:16px}
 dialog::backdrop{background:rgba(0,0,0,.45)}
-.dir{padding:8px 10px;border-bottom:1px solid var(--bd);cursor:pointer}
-.dir:hover{background:var(--card)}
+.dir{padding:8px 10px;border-bottom:1px solid var(--bd);cursor:pointer}.dir:hover{background:var(--card)}
 #dirs{max-height:300px;overflow:auto;border:1px solid var(--bd);border-radius:6px;margin:10px 0}
-table{border-collapse:collapse;font-size:13px;width:100%}
-th,td{border-bottom:1px solid var(--bd);padding:4px 6px;text-align:left;vertical-align:top}
-textarea{background:var(--bg);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:7px}
+#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#111;color:#fff;padding:9px 16px;border-radius:8px;opacity:0;transition:opacity .3s;pointer-events:none}
 </style></head><body>
-<h1>SRT Fixer</h1>
-<div class="card"><b id="st">...</b><div class="muted" id="sum"></div></div>
 
-<div class="card"><b>Folder de lucru</b> <span class="muted">(pentru butoanele de mai jos)</span><br>
-<input type="text" id="wf" readonly size="40" placeholder="/ (tot folderul media)" style="margin:8px 6px 8px 0">
-<button class="sec" onclick="pick('wf')">Alege folder...</button>
-<button class="sec" onclick="wf.value=''">Tot media</button><br>
-<button onclick="scan(false)">Dry run (doar listează)</button>
-<button onclick="scan(true)">Repară acum</button>
-<div class="muted" style="margin-top:8px">Rularea manuală ignoră istoricul și verifică din nou toate fișierele care se potrivesc cu pattern-ul, în folderul ales și subfolderele lui.</div>
+<div class="card">
+<h1>SRT Fixer</h1>
+<div id="st">...</div>
+<progress id="pg" style="display:none"></progress>
+<button id="stopbtn" class="danger" style="display:none" onclick="stop()">Oprește</button>
+<div class="muted" id="last"></div>
 </div>
 
-<div class="card"><b>Adăugare diacritice</b> <span class="muted">(în folderul de lucru, fișierele care se potrivesc cu pattern-ul)</span>
-<div class="muted" style="margin:6px 0">Pentru subtitrări fără diacritice sau cu diacritice parțiale. Întâi se repară encodingul, apoi se adaugă diacritice doar cuvintelor care nu au deja. Fișierele complete se sar, iar cuvintele cu majusculă în mijlocul propoziției (nume) rămân neatinse. Se păstrează .bak.</div>
-<button onclick="diacRun('analyze')">1. Analiză rapidă</button>
-<button onclick="diacRun('preview')">2. Previzualizare (dry run)</button>
-<button onclick="diacRun('apply')">3. Aplică</button>
-<button class="sec" onclick="diacStop()">Oprește</button>
-<div style="margin-top:10px">
+<div class="card"><b>Folder de lucru</b> <span class="muted">(folosit de toate butoanele de mai jos, recursiv)</span><br>
+<input type="text" id="wf" readonly size="42" placeholder="/ (tot folderul media)" style="margin:8px 6px 8px 0">
+<button class="sec" onclick="pick('wf')">Alege folder...</button>
+<button class="sec" onclick="$('wf').value=''">Tot media</button>
+
+<div class="step"><b>1. Encoding</b> <span class="muted">Windows-1250 / UTF-16 → UTF-8, sedilă → virgulă</span><br>
+<button data-act onclick="run('encoding_dry')">Dry run</button>
+<button data-act onclick="run('encoding','Repar encodingul fișierelor din {f}? Se păstrează .bak.')">Repară</button></div>
+
+<div class="step"><b>2. Diacritice</b> <span class="muted">pentru subtitrări fără diacritice sau cu diacritice parțiale</span><br>
+<button data-act onclick="run('diac_analyze')">Analiză rapidă</button>
+<button data-act onclick="run('diac_preview')">Previzualizare</button>
+<button data-act onclick="run('diac_apply','Adaug diacritice în fișierele fără sau cu diacritice parțiale din {f}? Se păstrează .bak.')">Aplică</button>
+<details style="margin-top:6px"><summary>Opțiuni diacritice</summary>
 <label>Fără diacritice: sub <input type="number" id="dn" step="0.5" min="0" style="width:70px"> % cuvinte</label>
 <label>Complet: peste <input type="number" id="dc" step="1" min="1" style="width:70px"> %</label><br>
 <label style="vertical-align:top">Cuvinte excluse (nume proprii, unul pe linie)</label>
 <textarea id="exc" rows="3" cols="22"></textarea>
-<button class="sec" onclick="save()">Salvează</button>
-</div>
-<div class="muted" id="dprog" style="margin-top:8px"></div>
-<div id="dtable" style="max-height:380px;overflow:auto;margin-top:6px"></div></div>
+<button class="sec" onclick="save()">Salvează</button></details></div>
 
-<div class="card"><b>Setări</b><br>
+<div class="step"><b>3. Backup (.bak)</b> <span class="muted">originalul fiecărui fișier modificat</span><br>
+<button data-act onclick="run('bak_list')">Verifică .bak</button>
+<button data-act onclick="run('bak_restore','Înlocuiesc subtitrările din {f} cu originalele din .bak? Modificările făcute după backup se pierd.')">Recuperează din .bak</button>
+<label><input type="checkbox" id="onlybroken"> doar fișierele stricate sau lipsă</label><br>
+<button data-act class="sec" onclick="run('bak_delete','Șterg fișierele .bak din {f}, doar acolo unde subtitrarea curentă e ok?')">Șterge .bak (doar unde totul e ok)</button></div>
+</div>
+
+<div class="card"><b>Rezultate</b>
+<button class="sec" style="float:right" onclick="clearWhat('results')">Șterge rezultate</button>
+<div class="muted" id="rsum" style="margin:6px 0"></div>
+<input type="text" id="fq" placeholder="Filtrează după nume sau stare..." size="34" oninput="lastKey='';poll(1)">
+<div id="rtable" style="max-height:420px;overflow:auto;margin-top:8px"></div></div>
+
+<div class="card"><details><summary>Setări</summary><div style="margin-top:8px">
 <label>Pattern fișiere <input type="text" id="pattern" size="14"></label>
-<label>Interval verificare (s) <input type="number" id="interval" min="10" style="width:80px"></label>
+<label>Interval monitorizare (s) <input type="number" id="interval" min="10" style="width:80px"></label>
 <label><input type="checkbox" id="backup"> Păstrează .bak</label><br>
-<label><input type="checkbox" id="watch"> Monitorizare automată în folderul:</label>
+<label><input type="checkbox" id="watch"> Monitorizare automată (doar encoding) în:</label>
 <input type="text" id="wtf" readonly size="26" placeholder="/ (tot folderul media)">
 <button class="sec" onclick="pick('wtf')">Alege...</button>
-<button class="sec" onclick="wtf.value=''">Tot media</button><br>
-<button style="margin-top:8px" onclick="save()">Salvează setările</button>
-<div class="muted">Pentru o curățare unică a tuturor subtitrărilor, pune temporar pattern <code>*.srt</code>.</div>
-</div>
+<button class="sec" onclick="$('wtf').value=''">Tot media</button><br>
+<button onclick="save()">Salvează setările</button>
+<div class="muted">Pentru o curățare unică a tuturor subtitrărilor, pune temporar pattern <code>*.srt</code>.</div></div></details></div>
 
-<div class="card"><b>Jurnal</b> <button class="sec" style="float:right" onclick="clearLog()">Șterge jurnal</button><pre id="log" style="margin-top:10px"></pre></div>
+<div class="card"><b>Jurnal</b> <button class="sec" style="float:right" onclick="clearWhat('log')">Șterge jurnal</button><pre id="log"></pre></div>
 
-<dialog id="dlg">
-<b>Alege folder</b>
-<div class="muted" id="crumb" style="margin-top:6px"></div>
-<div id="dirs"></div>
-<div class="muted" id="cnt"></div>
-<div style="margin-top:12px">
-<button onclick="choose()">Alege acest folder</button>
-<button class="sec" onclick="dlg.close()">Anulează</button>
-</div>
+<dialog id="dlg"><b>Alege folder</b>
+<div class="muted" id="crumb" style="margin-top:6px"></div><div id="dirs"></div><div class="muted" id="cnt"></div>
+<div style="margin-top:12px"><button onclick="choose()">Alege acest folder</button><button class="sec" onclick="dlg.close()">Anulează</button></div>
 </dialog>
+<div id="toast"></div>
 
 <script>
-let target=null, cur='';
-async function browse(path){
- const r=await fetch('api/browse?path='+encodeURIComponent(path));
- const d=await r.json();
- if(!r.ok){alert(d.error);return}
- cur=d.path;
- crumb.textContent='/'+d.path;
- cnt.textContent=d.srt+' fișiere .srt direct în acest folder';
- dirs.innerHTML='';
- if(d.parent!==null){const u=document.createElement('div');u.className='dir';u.textContent='⬆ ..';u.onclick=()=>browse(d.parent);dirs.appendChild(u)}
- for(const n of d.dirs){const e=document.createElement('div');e.className='dir';e.textContent='📁 '+n;
-  e.onclick=()=>browse(d.path?d.path+'/'+n:n);dirs.appendChild(e)}
- if(!d.dirs.length&&d.parent===null){dirs.textContent='Niciun subfolder'}
-}
-function pick(id){target=id;browse(document.getElementById(id).value||'');dlg.showModal()}
-function choose(){document.getElementById(target).value=cur;dlg.close()}
-
-async function refresh(){
- const d=await (await fetch('api/status')).json();
- st.textContent=d.running?'Se rulează...':(d.settings.watch?'Monitorizare activă ('+d.settings.pattern+' în /'+d.settings.watch_folder+')':'Monitorizare oprită');
- sum.textContent=(d.last_scan?'Ultima verificare: '+d.last_scan+'. ':'')+d.last_summary;
- log.textContent=d.log.join('\\n');
- if(!window.loaded){for(const k of ['pattern','interval'])document.getElementById(k).value=d.settings[k];
-  for(const k of ['watch','backup'])document.getElementById(k).checked=d.settings[k];
-  wf.value=d.settings.work_folder;wtf.value=d.settings.watch_folder;
-  dn.value=d.settings.diac_none;dc.value=d.settings.diac_complete;exc.value=(d.settings.exclude||[]).join('\\n');window.loaded=1}
-}
-async function post(url,body){
- const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
- if(!r.ok){const d=await r.json();alert(d.error||'Eroare')}
- refresh()}
-function scan(apply){
- if(apply&&!confirm('Repar fișierele '+pattern.value+' din /'+wf.value+' ?'))return;
- post('api/scan',{apply,folder:wf.value})}
-function clearLog(){post('api/clear')}
-function save(){post('api/settings',{pattern:pattern.value,interval:+interval.value,watch:watch.checked,
- backup:backup.checked,watch_folder:wtf.value,diac_none:+dn.value||1.5,diac_complete:+dc.value||20,
- exclude:exc.value.split('\\n').map(s=>s.trim()).filter(Boolean)})}
-function diacRun(mode){
- if(mode==='apply'&&!confirm('Adaug diacritice în fișierele fără diacritice sau cu diacritice parțiale din /'+wf.value+' ? Se păstrează .bak.'))return;
- post('api/diac',{mode,folder:wf.value})}
-function diacStop(){post('api/diac/stop')}
-const CL={none:'fără diacritice',partial:'parțial',complete:'complet (sărit)',empty:'prea puține cuvinte',busy:'în scriere',error:'eroare'};
-const ML={analyze:'analiză',preview:'previzualizare',apply:'aplicare'};
+const $=id=>document.getElementById(id);
+let target=null,cur='',lastKey='',loaded=false,pollT=null,lastJob=null;
+function toast(t){const e=$('toast');e.textContent=t;e.style.opacity=1;clearTimeout(window._t);window._t=setTimeout(()=>e.style.opacity=0,2600)}
 function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
-let lastDiac='';
-async function refreshDiac(){
- const d=await (await fetch('api/diac')).json();
- dprog.textContent=d.mode?((d.running?'Se rulează ('+ML[d.mode]+'): ':'Ultima rulare ('+ML[d.mode]+'): ')+d.done+' / '+d.total+' fișiere. '+d.summary):'';
- const key=d.mode+'|'+d.done+'|'+d.running+'|'+d.total+'|'+d.summary;
- if(key===lastDiac)return;lastDiac=key;
- let h='<table><tr><th>Fișier</th><th>Stare</th><th>% cuv. cu diacritice</th><th>% lipsă (si/in)</th><th>Cuvinte modificate</th><th>Exemple</th></tr>';
- for(const r of d.rows){h+='<tr><td>'+esc(r.path)+'</td><td>'+(CL[r.cls]||r.cls)+'</td><td>'+(r.r??'')+'</td><td>'+(r.m??'')+'</td><td>'+(r.changed??'')+(r.skipped?' ('+r.skipped+' linii sărite)':'')+(r.written?' ✔':'')+'</td><td>'+esc((r.samples||[]).join(', ')||r.err||'')+'</td></tr>'}
- dtable.innerHTML=h+'</table>'}
-setInterval(refreshDiac,2000);refreshDiac();
-setInterval(refresh,2000);refresh();
+async function api(url,body){
+ const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok){alert(d.error||'Eroare');return false}
+ return true}
+async function run(action,msg){
+ if(msg&&!confirm(msg.replace('{f}','/'+$('wf').value)))return;
+ if(await api('api/run',{action,folder:$('wf').value,only_broken:$('onlybroken').checked}))poll()}
+async function stop(){
+ $('stopbtn').disabled=true;$('stopbtn').textContent='Se oprește...';
+ if(await api('api/stop'))toast('Oprire cerută: se termină fișierul curent');poll()}
+async function clearWhat(w){await api('api/clear',{what:w});lastKey='';poll()}
+async function save(){
+ const ok=await api('api/settings',{pattern:$('pattern').value,interval:+$('interval').value||60,watch:$('watch').checked,
+ backup:$('backup').checked,watch_folder:$('wtf').value,diac_none:+$('dn').value||1.5,diac_complete:+$('dc').value||20,
+ exclude:$('exc').value.split('\\n').map(s=>s.trim()).filter(Boolean)});
+ if(ok)toast('Setări salvate ✓');poll()}
+
+async function browse(path){
+ const r=await fetch('api/browse?path='+encodeURIComponent(path));const d=await r.json();
+ if(!r.ok){alert(d.error);return}
+ cur=d.path;$('crumb').textContent='/'+d.path;
+ $('cnt').textContent=d.srt+' fișiere .srt și '+d.bak+' fișiere .bak direct în acest folder';
+ const box=$('dirs');box.innerHTML='';
+ if(d.parent!==null){const u=document.createElement('div');u.className='dir';u.textContent='⬆ ..';u.onclick=()=>browse(d.parent);box.appendChild(u)}
+ for(const n of d.dirs){const e=document.createElement('div');e.className='dir';e.textContent='📁 '+n;
+  e.onclick=()=>browse(d.path?d.path+'/'+n:n);box.appendChild(e)}
+ if(!d.dirs.length&&d.parent===null)box.textContent='Niciun subfolder'}
+function pick(id){target=id;browse($(id).value||'');$('dlg').showModal()}
+function choose(){$(target).value=cur;$('dlg').close()}
+
+function cls(s){
+ if(/^(eroare|stricat|lipsește)/.test(s))return'bad';
+ if(/^(de reparat|mai are|păstrat|în scriere|sărit|fără diacritice|parțial)/.test(s))return'warn';
+ if(/^(ok|reparat|restaurat|scris|șters|complet)/.test(s))return'good';return''}
+
+async function poll(fast){
+ clearTimeout(pollT);
+ let d;try{d=await (await fetch('api/state')).json()}catch(e){pollT=setTimeout(poll,4000);return}
+ const j=d.job,S=d.settings;lastJob=j;
+ if(!loaded){$('pattern').value=S.pattern;$('interval').value=S.interval;$('watch').checked=S.watch;$('backup').checked=S.backup;
+  $('wf').value=S.work_folder;$('wtf').value=S.watch_folder;$('dn').value=S.diac_none;$('dc').value=S.diac_complete;
+  $('exc').value=(S.exclude||[]).join('\\n');loaded=true}
+ let t;
+ if(j.running)t=j.stop?'⏳ Se oprește după fișierul curent... ('+j.done+'/'+j.total+')':'▶ Rulează: '+j.name+' — '+j.done+'/'+j.total;
+ else if(j.stopped)t='⏹ Oprit: '+j.name+' la '+j.done+'/'+j.total;
+ else if(j.name)t='✔ Gata: '+j.name;
+ else t=S.watch?'Monitorizare activă ('+S.pattern+' în /'+S.watch_folder+')':'Inactiv';
+ $('st').textContent=t;
+ const pg=$('pg');pg.style.display=j.running?'':'none';pg.max=j.total||1;pg.value=j.done;
+ const sb=$('stopbtn');sb.style.display=j.running?'':'none';sb.disabled=j.stop;sb.textContent=j.stop?'Se oprește...':'Oprește';
+ document.querySelectorAll('button[data-act]').forEach(b=>b.disabled=j.running);
+ $('last').textContent=d.status.last_scan?'Ultima operație terminată: '+d.status.last_scan:'';
+ $('log').textContent=d.log.join('\\n');
+ const q=$('fq').value.toLowerCase();
+ const key=[j.name,j.done,j.total,j.running,j.stop,j.summary,j.rows.length,q].join('|');
+ if(key!==lastKey){lastKey=key;
+  $('rsum').textContent=j.summary;
+  const rows=j.rows.filter(r=>!q||(r.path+' '+r.state).toLowerCase().includes(q));
+  let h='<table><tr><th>Fișier</th><th>Stare</th><th>Detalii</th><th>Exemple</th></tr>';
+  for(const r of rows.slice(0,1500))h+='<tr><td>'+esc(r.path)+'</td><td class="'+cls(r.state)+'">'+esc(r.state)+'</td><td>'+esc(r.info)+'</td><td>'+esc(r.ex)+'</td></tr>';
+  if(rows.length>1500)h+='<tr><td colspan="4">... încă '+(rows.length-1500)+' rânduri (folosește filtrul)</td></tr>';
+  $('rtable').innerHTML=rows.length?h+'</table>':'<span class="muted">Niciun rezultat.</span>'}
+ pollT=setTimeout(poll,j.running?1000:4000)}
+poll();
 </script></body></html>"""
 
 
@@ -369,9 +562,9 @@ def index():
     return PAGE
 
 
-@app.get("/api/status")
-def api_status():
-    return jsonify({**status, "settings": settings, "log": list(log)})
+@app.get("/api/state")
+def api_state():
+    return jsonify(settings=settings, status=status, job=job, log=list(log))
 
 
 @app.get("/api/browse")
@@ -382,60 +575,47 @@ def api_browse():
     except (ValueError, PermissionError, OSError) as e:
         return jsonify(error=str(e)), 400
     dirs = sorted((d.name for d in entries if d.is_dir() and not d.name.startswith(".")), key=str.lower)
-    srt = sum(1 for f in entries if f.is_file() and f.name.lower().endswith(".srt"))
+    names = [f.name.lower() for f in entries if f.is_file()]
     root = MEDIA.resolve()
     parent = None if p == root else rel_of(p.parent)
-    return jsonify(path=rel_of(p), parent=parent, dirs=dirs, srt=srt)
+    return jsonify(path=rel_of(p), parent=parent, dirs=dirs,
+                   srt=sum(n.endswith(".srt") for n in names), bak=sum(n.endswith(".srt.bak") for n in names))
 
 
-@app.post("/api/scan")
-def api_scan():
+@app.post("/api/run")
+def api_run():
     d = request.get_json(silent=True) or {}
     folder = d.get("folder", settings["work_folder"])
     try:
         resolve(folder)
     except ValueError as e:
         return jsonify(error=str(e)), 400
-    settings["work_folder"] = folder
-    SETTINGS_FILE.write_text(json.dumps(settings))
-    threading.Thread(target=scan, args=(bool(d.get("apply")), False, folder), daemon=True).start()
-    return jsonify(ok=True)
-
-
-@app.post("/api/diac")
-def api_diac():
-    d = request.get_json(silent=True) or {}
-    mode = d.get("mode")
-    folder = d.get("folder", settings["work_folder"])
-    if mode not in ("analyze", "preview", "apply"):
-        return jsonify(error="Mod necunoscut"), 400
-    try:
-        resolve(folder)
-    except ValueError as e:
-        return jsonify(error=str(e)), 400
-    if status["running"]:
+    w = action_worker(d.get("action"), d)
+    if not w:
+        return jsonify(error="Acțiune necunoscută"), 400
+    if not lock.acquire(blocking=False):
         return jsonify(error="O altă operație rulează deja"), 409
     settings["work_folder"] = folder
-    SETTINGS_FILE.write_text(json.dumps(settings))
-    threading.Thread(target=diac_job, args=(mode, folder), daemon=True).start()
+    save_settings()
+    job.update(name=w[0], running=True, stop=False, stopped=False, done=0, total=0, rows=[], summary="")
+    threading.Thread(target=run_worker, args=(w[1], folder), daemon=True).start()
     return jsonify(ok=True)
 
 
-@app.get("/api/diac")
-def api_diac_state():
-    return jsonify(diac)
-
-
-@app.post("/api/diac/stop")
-def api_diac_stop():
-    diac["stop"] = True
+@app.post("/api/stop")
+def api_stop():
+    if job["running"]:
+        job["stop"] = True
     return jsonify(ok=True)
 
 
 @app.post("/api/clear")
 def api_clear():
-    log.clear()
-    status["last_summary"] = ""
+    what = (request.get_json(silent=True) or {}).get("what")
+    if what == "log":
+        log.clear()
+    elif what == "results" and not job["running"]:
+        job.update(name="", stopped=False, done=0, total=0, rows=[], summary="")
     return jsonify(ok=True)
 
 
@@ -450,8 +630,8 @@ def api_settings():
     for k in DEFAULTS:
         if k in d:
             settings[k] = d[k]
-    SETTINGS_FILE.write_text(json.dumps(settings))
-    add_log(f"Setări salvate: {settings}")
+    save_settings()
+    add_log("Setări salvate")
     wake.set()
     return jsonify(ok=True)
 
@@ -460,4 +640,4 @@ if __name__ == "__main__":
     add_log(f"Pornit. Folder media: {MEDIA}")
     threading.Thread(target=watcher, daemon=True).start()
     wake.set()
-    app.run(host="0.0.0.0", port=8765)
+    app.run(host="0.0.0.0", port=PORT)
