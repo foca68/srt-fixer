@@ -1,0 +1,11 @@
+services:
+  srt-fixer:
+    image: ghcr.io/foca68/srt-fixer:latest   # înlocuiește USER cu numele tău de pe GitHub (litere mici)
+    # build: .                             # sau construiește local, în loc de linia de mai sus
+    container_name: srt-fixer
+    restart: unless-stopped
+    ports:
+      - "8766:8766"
+    volumes:
+      - /mnt/user/media:/media             # folderul rădăcină cu filmele (ajustează)
+      - /mnt/user/appdata/srt-fixer:/config

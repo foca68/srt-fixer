@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>srt-fixer</Name>
+  <Repository>ghcr.io/foca68/srt-fixer:latest</Repository>
+  <Registry/>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/foca68/srt-fixer/issues</Support>
+  <Project>https://github.com/foca68/srt-fixer</Project>
+  <Overview>Repara automat diacriticele din subtitrarile .srt (Windows-1250 citit gresit, ş/ţ cu sedila) si le salveaza in UTF-8. Interfata web cu dry run si monitorizare automata pentru fisiere noi *.ro.srt.</Overview>
+  <Category>MediaApp:Other Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8766]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/foca68/srt-fixer/main/my-srt-fixer.xml</TemplateURL>
+  <Icon/>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="Web UI" Target="8766" Default="8766" Mode="tcp" Description="Portul interfetei web" Type="Port" Display="always" Required="true" Mask="false">8766</Config>
+  <Config Name="Folder filme" Target="/media" Default="/mnt/user/media" Mode="rw" Description="Folderul radacina cu filmele si subtitrarile. Subfolderele se aleg din interfata aplicatiei" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media</Config>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/srt-fixer" Mode="rw" Description="Setari si istoric" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/srt-fixer</Config>
+</Container>
